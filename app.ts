@@ -61,6 +61,7 @@ type RestoreState = Record<string, CapabilityValue>;
 
 interface Timer {
   id: NodeJS.Timeout | null;
+  expiryWarnings: Map<number, NodeJS.Timeout>;
   generation: symbol;
   device: DeviceReference;
   timeOn: number;
@@ -106,6 +107,12 @@ class TimerApp extends Homey.App {
 
   private timerFinishedTrigger: Homey.FlowCardTrigger | null = null;
 
+  private timerExpiringTrigger: Homey.FlowCardTrigger | null = null;
+
+  private timerExpiryOffsets = new Map<string, Set<number>>();
+
+  private timerExpiryArgumentsRevision = 0;
+
   private saveTimersTimeout: NodeJS.Timeout | null = null;
 
   private deviceOperations = new Map<string, Promise<unknown>>();
@@ -119,13 +126,18 @@ class TimerApp extends Homey.App {
     await this.initCloudUrl();
     this.initFlowCards();
     this.restoreTimerActivity();
+    await this.refreshTimerExpiryOffsets();
     await this.restoreTimers();
 
     this.log("Timer App is running...");
   }
 
   async onUninit(): Promise<void> {
+    this.timerExpiringTrigger?.removeListener("update", this.refreshTimerExpiryOffsets);
+    this.timerExpiringTrigger = null;
+    this.timerExpiryOffsets.clear();
     for (const timer of Object.values(this.timers)) {
+      this.clearTimerExpiryWarnings(timer);
       if (timer.id) {
         clearTimeout(timer.id);
       }
@@ -203,6 +215,15 @@ class TimerApp extends Homey.App {
     });
     this.registerDeviceAutocompleteListener(this.timerFinishedTrigger, "timer");
 
+    this.timerExpiringTrigger = this.homey.flow.getTriggerCard("timer_expiring");
+    this.timerExpiringTrigger.registerRunListener((args: Record<string, unknown>, state: Record<string, unknown>) => {
+      const device = args.device as DeviceReference | undefined;
+      const offset = this.getTimerExpiryOffset(args);
+      return offset !== undefined && device?.id === state.deviceId && offset === state.offset;
+    });
+    this.registerDeviceAutocompleteListener(this.timerExpiringTrigger, "timer");
+    this.timerExpiringTrigger.on("update", this.refreshTimerExpiryOffsets);
+
     const isTimerRunning = this.homey.flow.getConditionCard("is_timer_running");
     isTimerRunning.registerRunListener((args: Record<string, unknown>) => {
       const device = args.device as DeviceReference;
@@ -236,6 +257,51 @@ class TimerApp extends Homey.App {
         .sort((a, b) => a.name.localeCompare(b.name));
     });
   }
+
+  private getTimerExpiryOffset(args: Record<string, unknown> | null | undefined): number | undefined {
+    const amount = args?.lead_time;
+    const unit = args?.unit;
+    if (typeof amount !== "number" || !Number.isSafeInteger(amount) || amount < 1
+      || (unit !== "seconds" && unit !== "minutes")) {
+      return undefined;
+    }
+    const offset = amount * (unit === "minutes" ? 60_000 : 1000);
+    return Number.isSafeInteger(offset) ? offset : undefined;
+  }
+
+  private refreshTimerExpiryOffsets = async (): Promise<void> => {
+    const trigger = this.timerExpiringTrigger;
+    if (!trigger) {
+      return;
+    }
+    const revision = ++this.timerExpiryArgumentsRevision;
+
+    try {
+      const argumentValues: (Record<string, unknown> | null)[] = await trigger.getArgumentValues();
+      if (trigger !== this.timerExpiringTrigger || revision !== this.timerExpiryArgumentsRevision) {
+        return;
+      }
+
+      const offsets = new Map<string, Set<number>>();
+      for (const args of argumentValues) {
+        const device = args?.device as DeviceReference | undefined;
+        const offset = this.getTimerExpiryOffset(args);
+        if (typeof device?.id !== "string" || !device.id || offset === undefined) {
+          continue;
+        }
+        const deviceOffsets = offsets.get(device.id) ?? new Set<number>();
+        deviceOffsets.add(offset);
+        offsets.set(device.id, deviceOffsets);
+      }
+
+      this.timerExpiryOffsets = offsets;
+      for (const timer of Object.values(this.timers)) {
+        this.scheduleTimerExpiryWarnings(timer);
+      }
+    } catch (error) {
+      this.error(`Unable to load timer_expiring Flow arguments: ${this.formatError(error)}`);
+    }
+  };
 
   async runScript(
     device: DeviceReference,
@@ -385,6 +451,7 @@ class TimerApp extends Homey.App {
     const startTime = Date.now();
     const timer: Timer = {
       id: null,
+      expiryWarnings: new Map(),
       generation,
       device: { id: apiDevice.id, name: apiDevice.name, icon: device.icon },
       timeOn,
@@ -397,6 +464,7 @@ class TimerApp extends Homey.App {
     };
     this.timers[device.id] = timer;
     this.armTimer(timer);
+    this.scheduleTimerExpiryWarnings(timer, startTime);
     this.scheduleSaveTimers();
     this.log(
       `${isReplacingTimer ? "Replaced" : "Set"} timer for device ${device.name} [${device.id}] `
@@ -490,6 +558,7 @@ class TimerApp extends Homey.App {
   }
 
   private cleanupTimer(timer: Timer): void {
+    this.clearTimerExpiryWarnings(timer);
     timer.capabilityInstance.destroy();
     delete this.timers[timer.device.id];
     this.scheduleSaveTimers();
@@ -497,6 +566,53 @@ class TimerApp extends Homey.App {
       timers: this.exportTimers(),
       device: timer.device,
     });
+  }
+
+  private clearTimerExpiryWarnings(timer: Timer): void {
+    for (const timeout of timer.expiryWarnings.values()) {
+      this.homey.clearTimeout(timeout);
+    }
+    timer.expiryWarnings.clear();
+  }
+
+  private scheduleTimerExpiryWarnings(timer: Timer, startedAt?: number): void {
+    const offsets = this.timerExpiryOffsets.get(timer.device.id);
+    for (const [offset, timeout] of timer.expiryWarnings) {
+      if (!offsets?.has(offset)) {
+        this.homey.clearTimeout(timeout);
+        timer.expiryWarnings.delete(offset);
+      }
+    }
+
+    const now = Date.now();
+    for (const offset of offsets ?? []) {
+      const warningTime = timer.offTime - offset;
+      if (!timer.expiryWarnings.has(offset) && (warningTime > now || warningTime === startedAt)) {
+        this.armTimerExpiryWarning(timer, offset, warningTime);
+      }
+    }
+  }
+
+  private armTimerExpiryWarning(timer: Timer, offset: number, warningTime: number): void {
+    const timeout = this.homey.setTimeout(() => {
+      const trigger = this.timerExpiringTrigger;
+      const { id, name } = timer.device;
+      if (!trigger || this.timers[id] !== timer || timer.expiryWarnings.get(offset) !== timeout) {
+        return;
+      }
+
+      timer.expiryWarnings.delete(offset);
+      const now = Date.now();
+      if (now < warningTime) {
+        this.armTimerExpiryWarning(timer, offset, warningTime);
+      } else if (now < timer.offTime) {
+        this.log(`Timer for ${name} [${id}] expires in ${offset / 1000} seconds`);
+        void trigger.trigger({}, { deviceId: id, offset }).catch((error) => {
+          this.error(`Failed to trigger timer_expiring for ${name} [${id}]: ${this.formatError(error)}`);
+        });
+      }
+    }, getNextTimeoutDelay(warningTime));
+    timer.expiryWarnings.set(offset, timeout);
   }
 
   private armTimer(timer: Timer, delay?: number): void {
@@ -680,6 +796,7 @@ class TimerApp extends Homey.App {
         const isExpired = storedTimer.offTime <= Date.now();
         const timer: Timer = {
           id: null,
+          expiryWarnings: new Map(),
           generation,
           device: { id: device.id, name: device.name },
           timeOn: storedTimer.timeOn,
@@ -724,6 +841,7 @@ class TimerApp extends Homey.App {
         }
 
         this.armTimer(timer);
+        this.scheduleTimerExpiryWarnings(timer);
         this.log(
           `Restored timer for device ${device.name} [${device.id}] with `
           + `${(timer.offTime - Date.now()) / 1000} seconds remaining.`,

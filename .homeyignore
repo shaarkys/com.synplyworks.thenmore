@@ -17,3 +17,10 @@ docs/
 .homeyignore
 .DS_Store
 Thumbs.db
+AGENTS.md
+TESTS/
+
+# AI development tooling
+graft/
+.graft/
+.ignore

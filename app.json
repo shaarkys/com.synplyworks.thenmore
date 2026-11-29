@@ -83,6 +83,61 @@
   "flow": {
     "triggers": [
       {
+        "id": "timer_expiring",
+        "title": {
+          "en": "Timer expires soon",
+          "nl": "Timer loopt bijna af"
+        },
+        "titleFormatted": {
+          "en": "Timer for [[device]] expires in [[lead_time]] [[unit]]",
+          "nl": "Timer voor [[device]] loopt over [[lead_time]] [[unit]] af"
+        },
+        "hint": {
+          "en": "Starts the Flow when the selected device's timer has the specified time remaining.",
+          "nl": "Start de Flow zodra de timer van het gekozen apparaat de opgegeven resterende tijd bereikt."
+        },
+        "args": [
+          {
+            "name": "device",
+            "type": "autocomplete",
+            "placeholder": {
+              "en": "Device",
+              "nl": "Apparaat"
+            }
+          },
+          {
+            "name": "lead_time",
+            "type": "number",
+            "min": 1,
+            "step": 1,
+            "placeholder": {
+              "en": "Time remaining",
+              "nl": "Resterende tijd"
+            }
+          },
+          {
+            "name": "unit",
+            "type": "dropdown",
+            "values": [
+              {
+                "id": "seconds",
+                "label": {
+                  "en": "seconds",
+                  "nl": "seconden"
+                }
+              },
+              {
+                "id": "minutes",
+                "label": {
+                  "en": "minutes",
+                  "nl": "minuten"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
         "id": "timer_finished",
         "title": {
           "en": "Timer finished",
